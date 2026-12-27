@@ -5,14 +5,23 @@ A super simple FastAPI application that allows students to view and sign up
 for extracurricular activities at Mergington High School.
 """
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Security
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import RedirectResponse
+from pydantic import BaseModel
+import json
 import os
 from pathlib import Path
+import secrets
+import time
 
 app = FastAPI(title="Mergington High School API",
               description="API for viewing and signing up for extracurricular activities")
+
+bearer_scheme = HTTPBearer(auto_error=False)
+active_tokens = {}
+TOKEN_LIFETIME_SECONDS = 24 * 60 * 60
 
 # Mount the static files directory
 current_dir = Path(__file__).parent
@@ -78,6 +87,31 @@ activities = {
 }
 
 
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+def load_teachers():
+    teachers_path = current_dir / "teachers.json"
+    with teachers_path.open(encoding="utf-8") as teachers_file:
+        return json.load(teachers_file)["teachers"]
+
+
+def require_teacher(
+    credentials: HTTPAuthorizationCredentials = Security(bearer_scheme),
+):
+    if credentials is None or credentials.scheme.lower() != "bearer":
+        raise HTTPException(status_code=401, detail="Teacher login required")
+
+    token_data = active_tokens.get(credentials.credentials)
+    if token_data is None or token_data["expires_at"] <= time.time():
+        active_tokens.pop(credentials.credentials, None)
+        raise HTTPException(status_code=401, detail="Teacher login required")
+
+    return token_data["username"]
+
+
 @app.get("/")
 def root():
     return RedirectResponse(url="/static/index.html")
@@ -88,8 +122,34 @@ def get_activities():
     return activities
 
 
+@app.post("/login")
+def login(request: LoginRequest):
+    for teacher in load_teachers():
+        if (
+            secrets.compare_digest(request.username, teacher["username"])
+            and secrets.compare_digest(request.password, teacher["password"])
+        ):
+            token = secrets.token_urlsafe(32)
+            active_tokens[token] = {
+                "username": teacher["username"],
+                "expires_at": time.time() + TOKEN_LIFETIME_SECONDS,
+            }
+            return {"token": token, "username": teacher["username"]}
+
+    raise HTTPException(status_code=401, detail="Invalid username or password")
+
+
+@app.get("/auth/status")
+def auth_status(teacher: str = Depends(require_teacher)):
+    return {"username": teacher}
+
+
 @app.post("/activities/{activity_name}/signup")
-def signup_for_activity(activity_name: str, email: str):
+def signup_for_activity(
+    activity_name: str,
+    email: str,
+    teacher: str = Depends(require_teacher),
+):
     """Sign up a student for an activity"""
     # Validate activity exists
     if activity_name not in activities:
@@ -111,7 +171,11 @@ def signup_for_activity(activity_name: str, email: str):
 
 
 @app.delete("/activities/{activity_name}/unregister")
-def unregister_from_activity(activity_name: str, email: str):
+def unregister_from_activity(
+    activity_name: str,
+    email: str,
+    teacher: str = Depends(require_teacher),
+):
     """Unregister a student from an activity"""
     # Validate activity exists
     if activity_name not in activities:
